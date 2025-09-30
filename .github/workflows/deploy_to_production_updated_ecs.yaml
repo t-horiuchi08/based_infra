@@ -1,0 +1,148 @@
+name: Update ECS Service
+
+on:
+  # t-sampleリポジトリのリリースが作成されたときをトリガー実行
+  repository_dispatch:
+    types: [production-update-ecs-service, production-update-ecs-t-pocket-service]
+  # ワークフローを手動でトリガー実行
+  workflow_dispatch:
+    inputs:
+      service_type:
+        description: 'Target service type'
+        required: true
+        default: 't-sample'
+        type: choice
+        options:
+          - t-sample
+          - t-pocket
+      plan_or_apply:
+        description: 'Terraform plan or apply'
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - plan
+          - apply
+
+# ジョブの定義
+jobs:
+  # planジョブの定義
+  terraform:
+    if: ${{  github.event.inputs.plan_or_apply == 'apply' || github.event.inputs.plan_or_apply == 'plan' }}
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      AWS_ROLE_TO_ASSUME: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+      TF_API_TOKEN: ${{ secrets.TF_API_TOKEN }}
+      IMAGE_TAG: ${{ github.event.client_payload.sha }}
+      ENVIRONMENT: 本番環境
+      # t-pocketの場合はt-pocket用のトークンとチャンネル、それ以外は通常のトークンとチャンネルを使用
+      SLACK_TOKEN: ${{ github.event.action == 'production-update-ecs-t-pocket-service' && secrets.T_POCKET_SLACK_TOKEN || github.event.inputs.service_type == 't-pocket' && secrets.T_POCKET_SLACK_TOKEN || secrets.SLACK_TOKEN }}
+      SLACK_CHANNEL_ID: ${{ github.event.action == 'production-update-ecs-t-pocket-service' && secrets.T_POCKET_SLACK_CHANNEL_ID || github.event.inputs.service_type == 't-pocket' && secrets.T_POCKET_SLACK_CHANNEL_ID || secrets.SLACK_CHANNEL_ID }}
+      SLACK_BOT_NAME: Terraform Notify
+      # デバッグ用：どのサービスタイプが使用されているかをログに出力
+      DEBUG_SERVICE_TYPE: ${{ github.event.action || github.event.inputs.service_type || 'unknown' }}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    outputs:
+      image_tag: ${{ steps.get_tag.outputs.image_tag }}
+      t_pocket_image_tag: ${{ steps.get_t_pocket_tag.outputs.t_pocket_image_tag }}
+
+    # ジョブのステップの定義
+    steps:
+      - name: Debug Service Type
+        run: echo "Service type is ${{ env.DEBUG_SERVICE_TYPE }}"
+
+      - name: Checkout
+        uses: actions/checkout@v2
+
+      - name: Configure AWS credentials from IAM Role
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 1200
+
+      - name: Get latest image tag from ECR
+        id: get_tag
+        run: |
+          IMAGE_TAG=$(aws ecr describe-images --repository-name production-t-sample-app-php \
+            --query "reverse(sort_by(imageDetails[?imageTags!=null], &imagePushedAt))[0].imageTags[0]" \
+            | sed -e 's/\"//g')
+          
+          if [ -z "$IMAGE_TAG" ]; then
+            echo "Error: Failed to retrieve a valid image tag."
+            exit 1
+          fi
+          
+          echo "Retrieved valid image tag: ${IMAGE_TAG}"
+          
+          # GitHub Actions用の出力としてIMAGE_TAGを設定
+          echo "image_tag=${IMAGE_TAG}" >> $GITHUB_OUTPUT
+
+      - name: Output latest image tag
+        run: |
+          echo "Latest image tag: ${{ steps.get_tag.outputs.image_tag }}"
+      
+      - name: Get latest t-pocket image tag from ECR
+        id: get_t_pocket_tag
+        run: |
+          T_POCKET_IMAGE_TAG=$(aws ecr describe-images --repository-name production-t-pocket-php \
+            --query "reverse(sort_by(imageDetails[?imageTags!=null], &imagePushedAt))[0].imageTags[0]" \
+            | sed -e 's/\"//g')
+          
+          if [ -z "$T_POCKET_IMAGE_TAG" ]; then
+            echo "Error: Failed to retrieve a valid image tag."
+            exit 1
+          fi
+          
+          echo "Retrieved valid image tag: ${T_POCKET_IMAGE_TAG}"
+          
+          # GitHub Actions用の出力としてT_POCKET_IMAGE_TAGを設定
+          echo "t_pocket_image_tag=${T_POCKET_IMAGE_TAG}" >> $GITHUB_OUTPUT
+  
+      - name: Output latest t-pocket image tag
+        run: |
+          echo "Latest t-pocket image tag: ${{ steps.get_t_pocket_tag.outputs.t_pocket_image_tag }}"
+
+      # 5秒待機
+      - name: Delay Start
+        run: sleep 5s
+      # Terraform実行環境のセットアップ
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform-version: 1.9.3
+          cli_config_credentials_token: ${{ env.TF_API_TOKEN }}
+      # Terraformの初期化
+      - name: Initialize Terraform
+        working-directory: enviroments/production
+        run: terraform init
+
+      - name: Install tfnotify
+        run: |
+          curl -L https://github.com/mercari/tfnotify/releases/download/v0.8.0/tfnotify_linux_amd64.tar.gz | tar -xz
+          sudo mv tfnotify /usr/local/bin/tfnotify
+
+      - name: Set current datetime as env variable
+        env:
+          TZ: 'Asia/Tokyo' # タイムゾーン指定
+        run: echo "CURRENT_DATETIME=$(date +'%Y-%m-%d %H:%M:%S')" >> $GITHUB_ENV
+
+      # Terraform Planの実行
+      - name: Plan Terraform and Notify
+        working-directory: enviroments/production
+        if: ${{  github.event.inputs.plan_or_apply == 'plan' }}
+        run: |
+          terraform plan -var "image_tag=${{ steps.get_tag.outputs.image_tag }}" -var "t_pocket_image_tag=${{ steps.get_t_pocket_tag.outputs.t_pocket_image_tag }}" -no-color | tfnotify --config ../../.tfnotify/.tfnotify.yml plan --message ":rocket: *対象：${{ env.ENVIRONMENT }}* - ${{ env.CURRENT_DATETIME }} Terraform Plan 結果"
+
+      # applyジョブの定義
+      - name: Apply Terraform and Notify
+        working-directory: enviroments/production
+        if: ${{  github.event.inputs.plan_or_apply == 'apply' }}
+        run: |
+          terraform apply -var "image_tag=${{ steps.get_tag.outputs.image_tag }}" -var "t_pocket_image_tag=${{ steps.get_t_pocket_tag.outputs.t_pocket_image_tag }}" -auto-approve | tfnotify --config ../../.tfnotify/.tfnotify.yml apply --message ":rocket: *対象：${{ env.ENVIRONMENT }}* - ${{ env.CURRENT_DATETIME }} Terraform Apply 完了"

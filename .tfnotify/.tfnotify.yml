@@ -1,0 +1,32 @@
+ci: github-actions
+notifier:
+  slack:
+    token: $SLACK_TOKEN
+    channel: $SLACK_CHANNEL_ID
+    bot: $SLACK_BOT_NAME
+terraform:
+  use_raw_output: true
+  plan:
+    template: |
+      <!channel>
+      :warning: *{{ .Message }}*
+      {{if .Result}}
+      ```
+      {{ .Result }}
+      ```
+      {{end}}
+      ```
+      {{ .Body }}
+      ```
+  apply:
+    template: |
+      <!channel>
+      :white_check_mark: *{{ .Message }}*
+      {{if .Result}}
+      ```
+      {{ .Result }}
+      ```
+      {{end}}
+      ```
+      {{ .Body }}
+      ```

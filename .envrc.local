@@ -1,0 +1,2 @@
+export AWS_PROFILE=<terraform実行用のaws configの設定>
+export TF_VAR_role_arn="<スイッチロールのARN>"

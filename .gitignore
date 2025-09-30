@@ -1,0 +1,16 @@
+*.tfvars
+*.tfvars.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+crash.log
+*.tfstate
+*.tfstate.*
+**/.terraform
+**/.terraform/*
+.idea
+!local.terraform.tfvars
+.envrc
+**/node_modules
+*/*/*.tfvars
